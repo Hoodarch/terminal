@@ -5,7 +5,7 @@
 On-chain intelligence for Robinhood Chain (chain ID 4663).
 
 - Terminal: [hoodarch.app](https://hoodarch.app)
-- Bot: [@TryHoodArch](https://x.com/TryHoodArch) on X. Mention it with `/token 0x…` and a screening card comes back.
+- Bot: [@TryHoodArch](https://x.com/TryHoodArch) on X. Mention it with `/token 0x…` and a screening card comes back; `/larp 0x…` leads with the LARP check and its evidence. Both work as a reply under any post that has a contract address.
 - $HOODARCH contract: `0x02e1d57e312d2471eb1b2990f11e83d222f1ed95`, launched on Pons. It is the only one.
 
 ## What is in this repository
