@@ -118,6 +118,21 @@ function techVerdict(tech) {
   return { status: 'warn', value: 'unproven · no app or code' };
 }
 
+/** The evidence behind the tech verdict, kept small for the cache and the /larp reply. */
+function techFacts(tech) {
+  if (!tech) return null;
+  const w = tech.website || {}, g = tech.github || {}, c = tech.contract || {};
+  const claims = (Array.isArray(tech.claims_checked) ? tech.claims_checked : []).filter((x) => x && x.claim).slice(0, 4)
+    .map((x) => ({ claim: clean(x.claim, 40), evidence: clean(x.evidence, 14).toLowerCase() }));
+  const none = !g.exists || /no public repo/i.test(g.note || '');
+  return {
+    site: w.url ? { loads: w.loads == null ? null : !!w.loads, app: w.app_works == null ? null : !!w.app_works } : null,
+    code: none ? { none: true } : { none: false, commits: g.commits_30d == null ? null : Number(g.commits_30d), fork: !!g.forked_from },
+    verified: c.source_verified == null ? null : !!c.source_verified,
+    claims,
+  };
+}
+
 async function screenFresh(addr, depth = 0) {
   const [code, nm, sym, tok, risk, tech] = await Promise.all([
     opt(rpc('eth_getCode', [addr, 'latest'])),
@@ -174,26 +189,73 @@ async function screenFresh(addr, depth = 0) {
   else na('owner', 'Owner');
   if (impl.v != null) add('proxy', 'Upgradeable', ZERO32.test(impl.v) ? 'pass' : 'warn', ZERO32.test(impl.v) ? 'no (EIP-1967)' : 'proxy');
   else na('proxy', 'Upgradeable');
-  return { ...s, indicators: L, ...scoreOf(L) };
+  return { ...s, indicators: L, ...scoreOf(L), tech: techFacts(tech) };
 }
 
 /** Screening for a token, cached in KV for 5 minutes when KV is configured. */
 async function screenToken(addr) {
   addr = addr.toLowerCase();
-  const key = 'xscreen:v3:' + addr;
+  const key = 'xscreen:v4:' + addr;
   if (kvCfg()) { try { const hit = await kv('GET', key); if (hit) return JSON.parse(hit); } catch { /* no cache */ } }
   const s = await screenFresh(addr);
   if (kvCfg() && s.contract !== null) await kv('SET', key, JSON.stringify(s), 'EX', 300).catch(() => {});
   return s;
 }
 
-function replyText(s) {
-  const head = [s.symbol ? '$' + s.symbol : null, s.name || null].filter(Boolean).join(' · ') || short(s.addr);
+const headOf = (s) => [s.symbol ? '$' + s.symbol : null, s.name || null].filter(Boolean).join(' · ') || short(s.addr);
+const viaOf = (s) => (s.via ? `\n(${short(s.via)} is a pool; screened its token)` : '');
+const scoreLine = (s) => (s.score == null ? 'Screening score: n/a (not enough data yet)' : `Screening score ${s.score}/100 · ${s.band} (${s.scored} checks)`);
+const linkLine = (s) => `Full read: hoodarch.app/#/token/${s.addr}`;
+/** Length as X counts it: every link is 23, Latin and general punctuation 1, anything else (…, emoji, CJK) 2. */
+const X1 = [[0, 4351], [8192, 8205], [8208, 8223], [8242, 8247]];
+const xLen = (str) => [...String(str).replace(/(https?:\/\/)?hoodarch\.app\/\S*/g, 'x'.repeat(23))]
+  .reduce((n, ch) => { const c = ch.codePointAt(0); return n + (X1.some(([lo, hi]) => c >= lo && c <= hi) ? 1 : 2); }, 0);
+function noTokenText(s, cmd) {
   if (s.contract === false) return `${short(s.addr)} has no contract code on Robinhood Chain.`;
-  if (s.notToken) return `${short(s.addr)} is a contract but not a token, so there is nothing to screen. Send the token's contract address: /token 0x…`;
-  const via = s.via ? `\n(${short(s.via)} is a pool; screened its token)` : '';
-  const sc = s.score == null ? 'Screening score: n/a (not enough data yet)' : `Screening score ${s.score}/100 · ${s.band} (${s.scored} checks)`;
-  return `${head}${via}\n${sc}\nFull read: hoodarch.app/#/token/${s.addr}`;
+  if (s.notToken) return `${short(s.addr)} is a contract but not a token, so there is nothing to screen. Send the token's contract address: /${cmd} 0x…`;
+  return null;
+}
+function larpVerdict(s) {
+  const t = (s.indicators || []).find((i) => i.key === 'tech');
+  if (!t || t.value === 'n/a') return 'n/a (no tech data yet)';
+  if (t.status === 'na') return 'n/a, no tech claimed';
+  return t.value;
+}
+
+/** /token reply: symbol, score, the LARP verdict, the link. */
+function replyText(s) {
+  const no = noTokenText(s, 'token');
+  if (no) return no;
+  return `${headOf(s)}${viaOf(s)}\n${scoreLine(s)}\nLARP check: ${larpVerdict(s)}\n${linkLine(s)}`;
+}
+
+/** /larp reply: the LARP verdict with its evidence first, then the token screening score and the link. */
+function larpText(s) {
+  const no = noTokenText(s, 'larp');
+  if (no) return no;
+  const f = s.tech;
+  // evidence lines, each with a keep-priority: when the reply is too long the lowest goes first
+  const ev = [];
+  if (f) {
+    ev.push({ p: 2, t: 'Site: ' + (!f.site ? 'none found' : f.site.loads === false ? 'down' : f.site.loads ? 'loads' : 'not checked')
+      + (f.site && f.site.app === true ? ', app works' : f.site && f.site.app === false ? ', app broken' : '') });
+    ev.push({ p: 1, t: 'Code: ' + (f.code.none ? 'no public repo' : (f.code.fork ? 'fork, ' : '') + (f.code.commits == null ? 'repo found' : `${f.code.commits} commits in 30d`)) });
+    const bad = f.claims.find((x) => x.evidence === 'contradicted');
+    const good = f.claims.find((x) => x.evidence === 'supported' || x.evidence === 'verified');
+    const cl = (c, word) => ({ p: 3, claim: c, word, get t() { return `Claim "${this.claim}": ${this.word}`; } });
+    if (bad) ev.push(cl(bad.claim, 'contradicted'));
+    else if (good) ev.push(cl(good.claim, 'supported'));
+  }
+  const build = () => [`${headOf(s)}${viaOf(s)}`, `LARP check: ${larpVerdict(s)}`, ...ev.map((x) => x.t), scoreLine(s), linkLine(s)].join('\n');
+  let out = build();
+  while (xLen(out) > 280 && ev.length) {
+    const low = ev.reduce((a, b) => (b.p < a.p ? b : a));
+    const cut = low.claim ? low.claim.length - (xLen(out) - 280) - 2 : 0;
+    if (low.claim && cut >= 12) low.claim = low.claim.slice(0, cut).trimEnd() + '…'; // shorten the claim before dropping it
+    else ev.splice(ev.indexOf(low), 1);
+    out = build();
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ card (satori via @vercel/og, plain element objects)
@@ -203,7 +265,7 @@ const DOT = { pass: K.green, warn: K.amber, fail: K.red, na: K.faint };
 const BAND = { Solid: K.green, Mixed: K.amber, Weak: K.red, 'n/a': K.muted };
 const el = (style, ...children) => ({ type: 'div', props: { style: { display: 'flex', ...style }, children: children.length === 1 ? children[0] : children } });
 
-function cardTree(s) {
+function cardTree(s, mode) {
   const col = BAND[s.band] || K.muted;
   const rows = s.indicators.length ? s.indicators : [{ label: 'Contract code', status: 'fail', value: 'none at this address' }];
   return el({ width: 1200, height: 675, backgroundColor: K.bg, backgroundImage: 'radial-gradient(circle at 0% 0%, rgba(52,211,153,0.12), rgba(5,7,10,0) 55%)', color: K.text },
@@ -213,7 +275,7 @@ function cardTree(s) {
         { type: 'img', props: { src: LOGO, width: 46, height: 46 } },
         el({ flexDirection: 'column', marginLeft: 14 },
           el({ fontSize: 26, letterSpacing: 5 }, 'HOODARCH'),
-          el({ fontSize: 15, color: K.muted, letterSpacing: 1 }, 'Token screening · Robinhood Chain'))),
+          el({ fontSize: 15, color: K.muted, letterSpacing: 1 }, mode === 'larp' ? 'LARP check + token screening · Robinhood Chain' : 'Token screening · Robinhood Chain'))),
       el({ fontSize: 18, color: K.text2 }, '@TryHoodArch')),
     el({ flex: 1, marginTop: 20 },
       el({ width: 420, flexDirection: 'column', marginRight: 26 },
@@ -241,10 +303,10 @@ function cardTree(s) {
       el({}, s.at.slice(0, 16).replace('T', ' ') + ' UTC'))));
 }
 
-async function renderCard(s) {
+async function renderCard(s, mode) {
   const { ImageResponse } = await import('@vercel/og');
-  const r = new ImageResponse(cardTree(s), { width: 1200, height: 675 });
+  const r = new ImageResponse(cardTree(s, mode), { width: 1200, height: 675 });
   return Buffer.from(await r.arrayBuffer());
 }
 
-module.exports = { screenToken, screenFresh, scoreOf, WEIGHTS, replyText, renderCard, simulateTransfer, techVerdict };
+module.exports = { screenToken, screenFresh, scoreOf, WEIGHTS, replyText, larpText, xLen, renderCard, simulateTransfer, techVerdict, techFacts };
